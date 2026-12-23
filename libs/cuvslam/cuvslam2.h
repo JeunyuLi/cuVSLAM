@@ -1069,6 +1069,27 @@ public:
                      bool attach = false);
 
   /**
+   * Localize `device_rig` in the map this Slam instance is building. Does not read a map from disk, does not replace
+   * the map and does not add a keyframe.
+   * Requires the `Config` this instance was constructed with to have `sync_mode == true` and `max_map_size == 0`.
+   * Images come from `state.context` for every camera of `device_rig`.
+   * @return The rig pose in the map world frame, or an error. The map is unchanged on error.
+   */
+  Result<Pose> LocalizeInLiveMap(const Rig& device_rig, const Odometry::State& state, const Pose& guess_pose,
+                                 const LocalizationSettings& settings);
+
+  /**
+   * Add a keyframe from another device (`device_id` 1..255) to the map this Slam instance is building.
+   * Images and tracks come from `state`. `device_id` 0 is reserved for the camera that owns the map.
+   * Requires `sync_mode == true` and `max_map_size == 0`.
+   * A non-keyframe does not modify the map and returns `world_from_rig`.
+   * A keyframe with no observations is an error. A keyframe whose loop closure fails is still written and
+   * `world_from_rig` is returned. A successful loop closure returns the optimized pose of that keyframe.
+   */
+  Result<Pose> TrackDevice(uint8_t device_id, const Rig& device_rig, const Odometry::State& state,
+                           const Pose& world_from_rig);
+
+  /**
    * Get SLAM metrics.
    * @param[out] metrics SLAM metrics
    */

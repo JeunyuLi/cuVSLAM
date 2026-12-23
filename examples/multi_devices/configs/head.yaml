@@ -1,0 +1,20 @@
+name: head
+model: gemini335
+device_id: 0
+serial_number: "CP0F463000EH"
+device_name_token: "Gemini 335"
+stereo:
+  width: 640
+  height: 480
+  fps: 30
+  format: Y8
+  disable_laser: true
+  frame_sync: true
+imu:
+  enabled: true
+  sample_rate_hz: 200
+  accel_full_scale: 4g
+  gyroscope_noise_density: 3.2e-05
+  gyroscope_random_walk: 2.0e-06
+  accelerometer_noise_density: 0.0004
+  accelerometer_random_walk: 8.0e-05

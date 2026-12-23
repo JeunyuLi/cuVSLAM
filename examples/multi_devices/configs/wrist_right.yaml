@@ -1,0 +1,14 @@
+name: wrist_right
+model: gemini305
+device_id: 1
+serial_number: "CV2L360000J8"
+device_name_token: "Gemini 305"
+stereo:
+  width: 640
+  height: 480
+  fps: 30
+  format: Y8
+  disable_laser: true
+  frame_sync: true
+imu:
+  enabled: false

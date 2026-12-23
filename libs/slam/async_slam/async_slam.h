@@ -20,7 +20,9 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <thread>
@@ -89,6 +91,16 @@ public:
 
   void TrackResult(FrameId frameId, int64_t timestamp_ns, const odom::IVisualOdometry::VOFrameStat& stat,
                    const sof::Images& images, const Isometry3T& delta);
+
+  // Grid-search `images` in the live map with `device_rig`. Does not replace the map or add a keyframe.
+  bool LocalizeInLiveMap(const camera::Rig& device_rig, const sof::Images& images, const Isometry3T& guess_pose,
+                         const Slam::LocalizationSettings& settings, Isometry3T& world_from_rig, std::string& error);
+
+  // Write one device keyframe (device_id 1..255) and, when loop closure succeeds, optimize the pose graph.
+  // `stat` is the same odometry statistic TrackResult consumes. A non-keyframe returns `world_from_rig`.
+  bool TrackDevice(uint8_t device_id, const camera::Rig& device_rig, FrameId frame_id, int64_t timestamp_ns,
+                   const odom::IVisualOdometry::VOFrameStat& stat, const sof::Images& images,
+                   const Isometry3T& world_from_rig, Isometry3T& result_pose, std::string& error);
 
   // Without `guess_pose`, the saved map's place recognition proposes the poses to verify.
   // With `attach`, a successful localization makes the session write into the loaded folder.
@@ -214,6 +226,8 @@ private:
   std::thread thread_;
   bool is_first_frame_ = true;
   VOTrackData track_data_;
+  // One loop-closure solver per device, built from that device's rig on its first keyframe. Caller thread only.
+  std::unordered_map<uint8_t, std::unique_ptr<ILoopClosureSolver>> device_loop_closure_solvers_;
   std::map<FrameId, VOTrackData> trajectory_;
   AsyncSlamLCTelemetry last_telemetry_;  // cache of the telemetry last popped from telemetry_queue_
 

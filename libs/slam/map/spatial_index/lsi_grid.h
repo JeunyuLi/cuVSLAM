@@ -154,12 +154,13 @@ public:
   // query landmarks by camera pose
   // landmarks_spatial_index.Query(task.guess_pose, radius_scale, radius_bias, *task.pose_graph_hypothesis,
   // [&](LandmarkId id) {return;}
+  // `query_rig` null uses this grid's rig, which is the behavior of the previous signature.
   template <typename FUNC>
   void QueryLandmarksByCameraPose(const Isometry3T& pose, const std::vector<CameraId>& cam_ids,
                                   const PoseGraphHypothesis& pose_graph_hypothesis, QueryOptions option,
-                                  FUNC&& lambda) const {
+                                  FUNC&& lambda, const camera::Rig* query_rig = nullptr) const {
     const std::function<void(LandmarkId)> func(lambda);
-    QueryLandmarksByCameraPoseV(pose, cam_ids, pose_graph_hypothesis, option, func);
+    QueryLandmarksByCameraPoseV(pose, cam_ids, pose_graph_hypothesis, option, func, query_rig);
   }
   // query relations (keyframe) of landmark
   template <typename FUNC>
@@ -213,7 +214,8 @@ protected:
   bool QueryV(const std::function<bool(LandmarkId)>& func) const;
   void QueryLandmarksByCameraPoseV(const Isometry3T& pose, const std::vector<CameraId>& cam_ids,
                                    const PoseGraphHypothesis& pose_graph_hypothesis, const QueryOptions& option,
-                                   const std::function<void(LandmarkId)>& func) const;
+                                   const std::function<void(LandmarkId)>& func,
+                                   const camera::Rig* query_rig = nullptr) const;
 
   void QueryLandmarkRelationsV(LandmarkId id, std::function<bool(KeyFrameId, const Vector2T& uv_norm)>& func) const;
 

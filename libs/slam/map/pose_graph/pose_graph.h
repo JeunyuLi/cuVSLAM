@@ -90,6 +90,14 @@ public:
                          const Matrix6T* head_pose_covariance, const std::string& frame_information,
                          const PoseGraphKeyframeInfo& extra_keyframe_info, const PoseGraphEdgeStat* stat = nullptr);
 
+  // Insert a keyframe linked to `parent` and leave the pose-graph head keyframe unchanged.
+  // `parent` invalid and `pose_rel` set: return InvalidKeyFrameId and insert nothing.
+  // `parent` invalid and `pose_rel` null: insert the node with no edge.
+  KeyFrameId AddKeyframeAfter(KeyFrameId parent, const PoseGraphHypothesis& pgh, const Isometry3T* pose_rel,
+                              const Matrix6T* covariance, const std::string& frame_information,
+                              const PoseGraphKeyframeInfo& extra_keyframe_info,
+                              const PoseGraphEdgeStat* stat = nullptr);
+
   void RemoveKeyframe(KeyFrameId keyframe_id);
   // add landmark-keyframe relation
   bool AddLandmarkRelation(LandmarkId landmark_id, KeyFrameId keyframe_id);

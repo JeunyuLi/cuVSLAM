@@ -97,7 +97,20 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
     MoveReadyStagedLandmarksToLSI(timestamp_ns);
   }
 
-  // add new track_id to staging3d_ and add record to StagingTrack3d::keyframes
+  StageAndPromoteTracks(staging3d_, rig_, keyFrameId, frame_data, images);
+
+  if (map_.database_) {
+    map_.pose_graph_hypothesis_.PutToDatabase(map_.database_.get());
+  }
+  RERUN(map_.logPoseGraph);
+}
+
+void LocalizerAndMapper::StageAndPromoteTracks(std::map<TrackId, StagingTrack3d>& staging, const camera::Rig& rig,
+                                               KeyFrameId keyframe_id, const VOFrameData& frame_data,
+                                               const Images& images) {
+  const uint64_t timestamp_ns = frame_data.timestamp_ns;
+
+  // add new track_id to staging and add record to StagingTrack3d::keyframes
   struct CreateDescriptorInfo {
     TrackId id;
     Vector2T desc_input;
@@ -115,18 +128,21 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
     }
 
     Vector2T uv_pix;
-    const auto& intrinsics = *rig_.intrinsics[tracks2d.cam_id];
+    if (tracks2d.cam_id >= rig.num_cameras || rig.intrinsics[tracks2d.cam_id] == nullptr) {
+      continue;
+    }
+    const auto& intrinsics = *rig.intrinsics[tracks2d.cam_id];
     if (!intrinsics.denormalizePoint(uv_norm, uv_pix)) {
       continue;
     }
 
     TrackOnKeyframe ttk;
-    ttk.keyframe_id = keyFrameId;
+    ttk.keyframe_id = keyframe_id;
     ttk.xyz_rel = it->second;
     ttk.uv_norm = uv_norm;
     ttk.uv_pix = uv_pix;
 
-    auto& new_track = staging3d_[id];
+    auto& new_track = staging[id];
     new_track.cam_id = tracks2d.cam_id;
     new_track.keyframes.push_back(ttk);
 
@@ -157,13 +173,13 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
       }
       std::vector<FeatureDescriptor> create_descriptor_output;
       map_.feature_descriptor_ops_->CreateDescriptors(images[cam_id], desc_inputs, create_descriptor_output);
-      // copy descriptors to staging3d_
+      // copy descriptors to the staging table
       for (size_t i = 0; i < track_ids.size(); i++) {
         if (i >= create_descriptor_output.size()) {
           break;
         }
         const auto id = track_ids[i];
-        auto& new_track = staging3d_[id];
+        auto& new_track = staging[id];
         new_track.fd = create_descriptor_output[i];
         new_track.cam_id = cam_id;
       }
@@ -172,10 +188,10 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
 
   // create landmarks
   to_remove_.clear();
-  to_remove_.reserve(staging3d_.size());
+  to_remove_.reserve(staging.size());
 
-  for (auto& [track_id, staging] : staging3d_) {
-    if (staging.cam_id >= images.size() || images[staging.cam_id] == nullptr) {
+  for (auto& [track_id, staged] : staging) {
+    if (staged.cam_id >= images.size() || images[staged.cam_id] == nullptr) {
       continue;
     }
 
@@ -183,21 +199,21 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
       continue;  // track is not lost yet
     }
 
-    if (staging.keyframes.empty()) {
+    if (staged.keyframes.empty()) {
       // wrong staging
       to_remove_.push_back(track_id);
       continue;
     }
 
-    if (staging.num_frames_not_tracked < staging_keyframes_thresh_) {
-      staging.num_frames_not_tracked++;
+    if (staged.num_frames_not_tracked < staging_keyframes_thresh_) {
+      staged.num_frames_not_tracked++;
       continue;
     }
 
-    // have to remove from staging3d_
+    // have to remove from the staging table
     to_remove_.push_back(track_id);
 
-    const LandmarkId landmark_id = map_.landmarks_spatial_index_->AddLandmark(staging.fd, timestamp_ns);
+    const LandmarkId landmark_id = map_.landmarks_spatial_index_->AddLandmark(staged.fd, timestamp_ns);
 
     if (landmark_id == InvalidLandmarkId) {
       continue;
@@ -205,7 +221,7 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
 
     // add relations
     // If landmark has no relation it will be ignored in MoveReadyStagedLandmarksToLSI
-    for (const auto& kfd : staging.keyframes) {
+    for (const auto& kfd : staged.keyframes) {
       const bool valid_keyframe = map_.pose_graph_.AddLandmarkRelation(landmark_id, kfd.keyframe_id);
       if (valid_keyframe) {
         Vector3T xyz_rel = kfd.xyz_rel;
@@ -215,15 +231,82 @@ void LocalizerAndMapper::AddKeyframe(const Isometry3T& from_last_keyframe, const
     }
   }
 
-  // cleanup staging3d
   for (const auto id : to_remove_) {
-    staging3d_.erase(id);
+    staging.erase(id);
   }
+}
+
+KeyFrameId LocalizerAndMapper::AddDeviceKeyframe(uint8_t device_id, const camera::Rig& rig,
+                                                  const Isometry3T& world_from_rig, const VOFrameData& frame_data,
+                                                  const Images& images) {
+  if (device_id == 0) {
+    return InvalidKeyFrameId;
+  }
+
+  auto chain_it = device_chains_.find(device_id);
+  if (chain_it == device_chains_.end()) {
+    auto created = std::make_unique<DeviceChain>();
+    created->rig = rig;
+    created->pnp = std::make_unique<pnp::PNPSolver>(created->rig);
+    chain_it = device_chains_.emplace(device_id, std::move(created)).first;
+  } else if (chain_it->second->rig.num_cameras != rig.num_cameras) {
+    return InvalidKeyFrameId;
+  }
+  DeviceChain& chain = *chain_it->second;
+
+  Isometry3T pose_estimate = world_from_rig;
+  RemoveScaleFromTransform(pose_estimate);
+
+  const Isometry3T* pose_rel = nullptr;
+  const Matrix6T* covariance = nullptr;
+  Isometry3T from_tail = Isometry3T::Identity();
+  Matrix6T tail_covariance = Matrix6T::Zero();
+  if (chain.tail != InvalidKeyFrameId) {
+    const Isometry3T* tail_pose = map_.pose_graph_hypothesis_.GetKeyframePose(chain.tail);
+    if (tail_pose != nullptr) {
+      from_tail = tail_pose->inverse() * pose_estimate;
+      RemoveScaleFromTransform(from_tail);
+    }
+    Isometry3T pnp_pose;
+    Matrix6T pnp_covariance;
+    if (CalcBetweenPoseOnRig(chain.rig, *chain.pnp, chain.tail, InvalidKeyFrameId, frame_data.tracks2d_norm,
+                             frame_data.tracks3d_rel, pnp_pose, pnp_covariance)) {
+      from_tail = pnp_pose;
+      tail_covariance = pnp_covariance;
+    } else {
+      Vector6T diagonal;
+      diagonal << 1000, 1000, 1000, 1000, 1000, 1000;
+      tail_covariance.setZero();
+      tail_covariance.diagonal() = diagonal;
+    }
+    pose_rel = &from_tail;
+    covariance = &tail_covariance;
+  }
+
+  PoseGraphEdgeStat edge_stat;
+  edge_stat.tracks3d_number = frame_data.tracks3d_rel.size();
+  PoseGraphKeyframeInfo extra_keyframe_info;
+  extra_keyframe_info.timestamp_ns = frame_data.timestamp_ns;
+
+  const KeyFrameId keyframe_id =
+      map_.pose_graph_.AddKeyframeAfter(chain.tail, map_.pose_graph_hypothesis_, pose_rel, covariance,
+                                        frame_data.frame_information, extra_keyframe_info, &edge_stat);
+  if (keyframe_id == InvalidKeyFrameId) {
+    return InvalidKeyFrameId;
+  }
+  map_.pose_graph_hypothesis_.SetKeyframePose(keyframe_id, pose_estimate);
+  if (keep_track_poses_) {
+    keyframe_sources_[keyframe_id] = frame_data.frame_id;
+  }
+
+  StageAndPromoteTracks(chain.staging, chain.rig, keyframe_id, frame_data, images);
+  chain.tail = keyframe_id;
 
   if (map_.database_) {
     map_.pose_graph_hypothesis_.PutToDatabase(map_.database_.get());
   }
   RERUN(map_.logPoseGraph);
+  return keyframe_id;
 }
 
 void LocalizerAndMapper::MoveReadyStagedLandmarksToLSI(uint64_t timestamp_ns) {

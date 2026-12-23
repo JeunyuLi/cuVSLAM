@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "common/coordinate_system.h"
@@ -117,6 +118,55 @@ AsyncSlam::~AsyncSlam() {
   SlamStdout("Destroyed AsyncSlam instance. ");
 }
 
+namespace {
+
+void FillVoFrameTracks(const camera::Rig& rig, const odom::IVisualOdometry::VOFrameStat& stat, const sof::Images& images,
+                       float max_landmarks_distance, VOFrameData& frame_data) {
+  frame_data.tracks2d_norm.reserve(stat.tracks2d.size());
+
+  std::unordered_set<TrackId> added_tracks;
+  int invalid_cam_id_count = 0;
+  for (const auto& [cam_id, track_id, uv] : stat.tracks2d) {
+    if (stat.tracks3d.find(track_id) == stat.tracks3d.end()) {
+      continue;  // remove landmarks without 3d
+    }
+    const Vector3T& v = stat.tracks3d.at(track_id);
+    if (v.norm() > max_landmarks_distance) {
+      continue;  // remove landmarks outside the max distance
+    }
+
+    if (cam_id >= images.size() || images[cam_id] == nullptr) {
+      continue;
+    }
+    if (cam_id >= rig.num_cameras) {
+      ++invalid_cam_id_count;
+      continue;  // skip invalid camera ID
+    }
+    const auto& intrinsics = rig.intrinsics[cam_id];
+    if (intrinsics == nullptr) {
+      SlamStderr("Intrinsics for camera %zu should not be null", static_cast<size_t>(cam_id));
+      continue;
+    }
+    Vector2T uv_norm;
+    if (!intrinsics->normalizePoint(uv, uv_norm)) {
+      continue;
+    }
+    frame_data.tracks2d_norm.emplace_back(VOFrameData::Track2DXY{cam_id, track_id, uv_norm});
+    added_tracks.insert(track_id);
+  }
+  if (invalid_cam_id_count > 0) {
+    SlamStdout("Skipped %d track(s) with invalid camera id", invalid_cam_id_count);
+  }
+  for (const auto& [track_id, xyz_rel] : stat.tracks3d) {
+    if (added_tracks.find(track_id) == added_tracks.end()) {
+      continue;
+    }
+    frame_data.tracks3d_rel[track_id] = xyz_rel;
+  }
+}
+
+}  // namespace
+
 void AsyncSlam::TrackResult(const FrameId frameId, const int64_t timestamp_ns,
                             const odom::IVisualOdometry::VOFrameStat& stat, const sof::Images& images,
                             const Isometry3T& delta) {
@@ -160,50 +210,7 @@ void AsyncSlam::TrackResult(const FrameId frameId, const int64_t timestamp_ns,
       std::lock_guard image_guard(processing_images_mutex_);
       processing_images_ = images;
     }
-    {
-      vo_keyframe->frame_data.tracks2d_norm.reserve(stat.tracks2d.size());
-
-      std::unordered_set<TrackId> added_tracks;
-      int invalid_cam_id_count = 0;
-      for (const auto& [cam_id, track_id, uv] : stat.tracks2d) {
-        if (stat.tracks3d.find(track_id) == stat.tracks3d.end()) {
-          continue;  // remove landmarks without 3d
-        }
-        const Vector3T& v = stat.tracks3d.at(track_id);
-        if (v.norm() > options_.max_landmarks_distance) {
-          continue;  // remove landmarks outside the max distance
-        }
-
-        if (cam_id >= images.size() || images[cam_id] == nullptr) {
-          continue;
-        }
-        if (cam_id >= rig_.num_cameras) {
-          ++invalid_cam_id_count;
-          continue;  // skip invalid camera ID
-        }
-        const auto& intrinsics = rig_.intrinsics[cam_id];
-        if (intrinsics == nullptr) {
-          SlamStderr("Intrinsics for camera %zu should not be null", static_cast<size_t>(cam_id));
-          continue;
-        }
-        Vector2T uv_norm;
-        if (!intrinsics->normalizePoint(uv, uv_norm)) {
-          continue;
-        }
-        vo_keyframe->frame_data.tracks2d_norm.emplace_back(VOFrameData::Track2DXY{cam_id, track_id, uv_norm});
-        added_tracks.insert(track_id);
-      }
-      if (invalid_cam_id_count > 0) {
-        SlamStdout("Skipped %d track(s) with invalid camera id", invalid_cam_id_count);
-      }
-      // rig space coordinates of the tracks that survived
-      for (const auto& [track_id, xyz_rel] : stat.tracks3d) {
-        if (added_tracks.find(track_id) == added_tracks.end()) {
-          continue;
-        }
-        vo_keyframe->frame_data.tracks3d_rel[track_id] = xyz_rel;
-      }
-    }
+    FillVoFrameTracks(rig_, stat, images, options_.max_landmarks_distance, vo_keyframe->frame_data);
     if (tail_.UpdateTimeByOdometry(timestamp_ns, current_pose)) {
       if (vpr_enabled_) {
         // Copy now: the worker may run after the image pool recycled these contexts.
@@ -230,6 +237,96 @@ void AsyncSlam::TrackResult(const FrameId frameId, const int64_t timestamp_ns,
           TrajectoryType::SLAM);
   }
 #endif
+}
+
+bool AsyncSlam::LocalizeInLiveMap(const camera::Rig& device_rig, const sof::Images& images, const Isometry3T& guess_pose,
+                                  const Slam::LocalizationSettings& settings, Isometry3T& world_from_rig,
+                                  std::string& error) {
+  LocalizerOptions options;
+  options.use_gpu = options_.use_gpu;
+  options.reproduce_mode = options_.reproduce_mode;
+  options.horizontal_search_radius = settings.horizontal_search_radius;
+  options.vertical_search_radius = settings.vertical_search_radius;
+  options.horizontal_step = settings.horizontal_step;
+  options.vertical_step = settings.vertical_step;
+  options.angle_step_rads = settings.angular_step_rads;
+  options.vpr_options = options_.vpr_options;
+
+  Localizer localizer;
+  try {
+    localizer.Init(device_rig, options);
+  } catch (const std::runtime_error& e) {
+    error = e.what();
+    return false;
+  }
+
+  Matrix6T covariance;
+  bool found = false;
+  {
+    std::lock_guard slam_guard(slam_mutex_);
+    found = localizer.LocalizeInLiveMap(*slam_, guess_pose, images, world_from_rig, covariance);
+  }
+  if (!found) {
+    error = "Can't localize in the live map using the provided image and guess";
+    return false;
+  }
+  return true;
+}
+
+bool AsyncSlam::TrackDevice(uint8_t device_id, const camera::Rig& device_rig, FrameId frame_id, int64_t timestamp_ns,
+                            const odom::IVisualOdometry::VOFrameStat& stat, const sof::Images& images,
+                            const Isometry3T& world_from_rig, Isometry3T& result_pose, std::string& error) {
+  if (device_id == 0) {
+    error = "device_id 0 is reserved for the camera that owns the map";
+    return false;
+  }
+  if (!stat.keyframe) {
+    result_pose = world_from_rig;
+    return true;
+  }
+  if (stat.tracks2d.empty()) {
+    error = "keyframe has no observations";
+    return false;
+  }
+
+  VOFrameData frame_data;
+  frame_data.frame_id = frame_id;
+  frame_data.timestamp_ns = timestamp_ns;
+  frame_data.frame_information = FrameInformationString(images);
+  FillVoFrameTracks(device_rig, stat, images, options_.max_landmarks_distance, frame_data);
+
+  bool loop_closed = false;
+  LocalizerAndMapper::LoopClosureStatus loop_status;
+  {
+    std::lock_guard slam_guard(slam_mutex_);
+    const KeyFrameId keyframe_id =
+        slam_->AddDeviceKeyframe(device_id, device_rig, world_from_rig, frame_data, images);
+    if (keyframe_id == InvalidKeyFrameId) {
+      error = "device rig camera count changed, or the keyframe could not be added";
+      return false;
+    }
+    auto& solver = device_loop_closure_solvers_[device_id];
+    if (!solver) {
+      solver.reset(CreateLoopClosureSolver(options_.loop_closure_solver_type, RansacType::kPnP,
+                                           !options_.reproduce_mode, device_rig));
+    }
+    slam_->DetectLoopClosure(*solver, device_rig, images, world_from_rig, loop_status);
+    if (loop_status.success) {
+      loop_closed = slam_->ApplyDeviceLoopClosureResult(device_id, loop_status.result_pose,
+                                                        loop_status.result_pose_covariance, loop_status.landmarks);
+    }
+  }
+  // OptimizePoseGraph_worker locks slam_mutex_ itself and refreshes the head chain's tail.
+  if (loop_closed) {
+    OptimizePoseGraph_worker(true);
+  }
+  {
+    std::lock_guard slam_guard(slam_mutex_);
+    const KeyFrameId tail = slam_->GetDeviceChainTail(device_id);
+    const Isometry3T* pose = slam_->GetMap().GetPoseGraphHypothesis().GetKeyframePose(tail);
+    result_pose = pose != nullptr ? *pose : world_from_rig;
+  }
+  return true;
 }
 
 void AsyncSlam::RecognizePlace(vpr::VprImage image, Slam::RecognizePlaceFinishCB finish_cb) {

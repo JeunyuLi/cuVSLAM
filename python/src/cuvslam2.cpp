@@ -1339,6 +1339,60 @@ NB_MODULE(_cuvslam, m) {
            "Returns:\n"
            "    Current rig pose in world frame")
       .def(
+          "localize_in_live_map",
+          [](Slam& self, const Rig& rig, const Odometry::State& state, const Pose& guess_pose,
+             const Slam::LocalizationSettings& settings) -> std::optional<Pose> {
+            Result<Pose> result;
+            {
+              nb::gil_scoped_release release;
+              result = self.LocalizeInLiveMap(rig, state, guess_pose, settings);
+            }
+            if (!result.data.has_value()) {
+              nb::module_::import_("warnings").attr("warn")(result.error_message);
+              return std::nullopt;
+            }
+            return result.data;
+          },
+          nb::arg("rig"), nb::arg("state"), nb::arg("guess_pose"), nb::arg("settings"),
+          "Localize `rig` in the map this Slam is building.\n\n"
+          "Does not read a map from disk, replace the map or add a keyframe. Images come from `state.context`.\n"
+          "Requires `Config.sync_mode` True and `Config.max_map_size` 0.\n\n"
+          "Parameters:\n"
+          "    rig: Camera rig of the device being localized\n"
+          "    state: Odometry state of that device, including image context\n"
+          "    guess_pose: Initial pose guess in the map world frame\n"
+          "    settings: Localization settings\n"
+          "Returns:\n"
+          "    The rig pose in the map world frame, or None. On failure a warning carries the reason.")
+      .def(
+          "track_device",
+          [](Slam& self, uint8_t device_id, const Rig& rig, const Odometry::State& state, const Pose& world_from_rig)
+              -> std::optional<Pose> {
+            Result<Pose> result;
+            {
+              nb::gil_scoped_release release;
+              result = self.TrackDevice(device_id, rig, state, world_from_rig);
+            }
+            if (!result.data.has_value()) {
+              nb::module_::import_("warnings").attr("warn")(result.error_message);
+              return std::nullopt;
+            }
+            return result.data;
+          },
+          nb::arg("device_id"), nb::arg("rig"), nb::arg("state"), nb::arg("world_from_rig"),
+          "Add a keyframe from another device to the map this Slam is building.\n\n"
+          "`device_id` is 1..255. 0 is reserved for the camera that owns the map. Images and tracks come from\n"
+          "`state`. A non-keyframe does not modify the map and returns `world_from_rig`. A keyframe is written even\n"
+          "when loop closure fails; a successful loop closure returns the optimized keyframe pose.\n"
+          "Requires `Config.sync_mode` True and `Config.max_map_size` 0.\n\n"
+          "Parameters:\n"
+          "    device_id: Device identifier, 1..255\n"
+          "    rig: Camera rig of that device\n"
+          "    state: Odometry state of that device\n"
+          "    world_from_rig: Pose of that rig in the map world frame\n"
+          "Returns:\n"
+          "    The rig pose in the map world frame, or None. On failure a warning carries the reason.")
+      .def(
           "get_all_slam_poses",
           [](const Slam& self, uint32_t max_poses_count) -> std::vector<PoseStamped> {
             std::vector<PoseStamped> poses;

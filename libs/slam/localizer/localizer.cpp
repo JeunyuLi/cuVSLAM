@@ -128,6 +128,7 @@ bool Localizer::Localize(const std::vector<Isometry3T>& guess_poses, const sof::
 
 // TODO: Why do we need current_pose here?
 bool Localizer::Localize(const Isometry3T& guess_pose, const sof::Images& images, LocalizationResult& result) {
+  search_target_ = nullptr;
   guess_pose_ = guess_pose;
 
   // Reset the search state; leftovers from a rejected guess would cut this search short.
@@ -166,6 +167,38 @@ bool Localizer::Localize(const Isometry3T& guess_pose, const sof::Images& images
   }
 
   return false;
+}
+
+bool Localizer::LocalizeInLiveMap(LocalizerAndMapper& live_map, const Isometry3T& guess_pose, const sof::Images& images,
+                                  Isometry3T& world_from_rig, Matrix6T& covariance) {
+  if (!slam_ || !first_lcs_ || !second_lcs_) {
+    return false;
+  }
+
+  search_target_ = &live_map;
+  guess_pose_ = guess_pose;
+  trial_ = 0;
+  max_simple_loop_closure_status_ = LoopClosureStatus{};
+  max_exact_loop_closure_status_ = LoopClosureStatus{};
+  output_queue_ = {};
+
+  VOFrameInfo fi;
+  fi.images_ = images;
+  fi.valid_ = true;
+  process_frame_info_ = fi;
+  for (;;) {
+    if (!Step()) {
+      break;
+    }
+  }
+  search_target_ = nullptr;
+
+  if (max_exact_loop_closure_status_.Weight() <= 0) {
+    return false;
+  }
+  world_from_rig = max_exact_loop_closure_status_.result_pose;
+  covariance = max_exact_loop_closure_status_.result_pose_covariance;
+  return true;
 }
 
 bool Localizer::GenerateTrial(uint64_t trial, Isometry3T& isometry_current) const {
@@ -232,18 +265,23 @@ bool Localizer::Step() {
   return true;
 }
 
+LocalizerAndMapper& Localizer::MapForSearch() const {
+  return search_target_ != nullptr ? *search_target_ : *slam_;
+}
+
 bool Localizer::FastLoopClosure(const Isometry3T& isometry_current, const Images& frame_images,
                                 LoopClosureStatus& simple_loop_closure_status) const {
   LocalizerAndMapper::LoopClosureStatus slam_loop_closure_status;
   const Isometry3T& guess = isometry_current;
+  LocalizerAndMapper& map = MapForSearch();
 
   bool simple_lc_success = false;
   if (first_lcs_) {
-    slam_->DetectLoopClosure(*first_lcs_, frame_images, guess, slam_loop_closure_status);
+    map.DetectLoopClosure(*first_lcs_, rig_, frame_images, guess, slam_loop_closure_status);
     simple_lc_success = slam_loop_closure_status.success;
   }
 
-  const KeyFrameId best_kf = slam_->FindKeyframeWithMostLandmarks(slam_loop_closure_status.landmarks);
+  const KeyFrameId best_kf = map.FindKeyframeWithMostLandmarks(slam_loop_closure_status.landmarks);
   simple_loop_closure_status.SetLC(best_kf, slam_loop_closure_status);
 
   return simple_lc_success;
@@ -257,12 +295,13 @@ bool Localizer::AccurateLoopClosure(const LoopClosureStatus& source, LoopClosure
   if (!second_lcs_) {
     return false;
   }
-  slam_->DetectLoopClosure(*second_lcs_, frame_images, guess, slam_loop_closure_status);
+  LocalizerAndMapper& map = MapForSearch();
+  map.DetectLoopClosure(*second_lcs_, rig_, frame_images, guess, slam_loop_closure_status);
   if (!slam_loop_closure_status.success) {
     return false;
   }
 
-  const KeyFrameId best_kf = slam_->FindKeyframeWithMostLandmarks(slam_loop_closure_status.landmarks);
+  const KeyFrameId best_kf = map.FindKeyframeWithMostLandmarks(slam_loop_closure_status.landmarks);
 
   loop_closure_status.SetLC(best_kf, slam_loop_closure_status);
   loop_closure_status.SetFrame(source.trial_id, source.dist_from_hint, source.guess_pose);

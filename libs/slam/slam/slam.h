@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <random>
+#include <unordered_map>
 
 #include "camera/rig.h"
 #include "common/camera_id.h"
@@ -142,6 +144,16 @@ public:
   //   images - Input images from cameras for descriptor extraction
   void AddKeyframe(const Isometry3T& from_last_keyframe, const VOFrameData& frame_data, const Images& images);
 
+  // Keyframe of a device other than the one that owns this map (device_id 0).
+  // The pose-graph head, GetCurrentPose() and staging3d_ stay unchanged.
+  // Returns InvalidKeyFrameId, without modifying the map, when device_id is 0 or the rig's camera count
+  // differs from the rig stored for that device on its first call.
+  KeyFrameId AddDeviceKeyframe(uint8_t device_id, const camera::Rig& rig, const Isometry3T& world_from_rig,
+                               const VOFrameData& frame_data, const Images& images);
+
+  // Latest keyframe of a device chain. InvalidKeyFrameId when the device has never added one.
+  KeyFrameId GetDeviceChainTail(uint8_t device_id) const;
+
   // ----- Data query -----
 
   // Returns the current estimated pose of the camera rig in the world coordinate frame.
@@ -210,6 +222,10 @@ public:
   void DetectLoopClosure(const ILoopClosureSolver& loop_closure_solver, const Images& images,
                          const Isometry3T& world_from_rig_guess, LoopClosureStatus& status);
 
+  // Same search, but frustum, extrinsics and intrinsics come from `rig` instead of this mapper's rig.
+  void DetectLoopClosure(const ILoopClosureSolver& loop_closure_solver, const camera::Rig& rig, const Images& images,
+                         const Isometry3T& world_from_rig_guess, LoopClosureStatus& status);
+
   // ----- Loop closure result processing -----
 
   // Find the keyframe that observes the most landmarks from the provided set.
@@ -258,6 +274,11 @@ public:
   //   true if loop closure successfully applied, false if keyframes not found or edge cannot be added
   bool ApplyLoopClosureResult(const Isometry3T& world_from_lc, const Matrix6T& lc_pose_covariance,
                               const std::vector<LandmarkInSolver>& lc_landmarks);
+
+  // Like ApplyLoopClosureResult, but the edge and the landmark relations attach to the device chain tail
+  // instead of the pose-graph head, and the tail pose stands in for GetCurrentPose().
+  bool ApplyDeviceLoopClosureResult(uint8_t device_id, const Isometry3T& world_from_lc,
+                                    const Matrix6T& lc_pose_covariance, const std::vector<LandmarkInSolver>& lc_landmarks);
 
   // Perform pose graph optimization to refine all keyframe poses.
   //
@@ -359,6 +380,16 @@ private:
   // ----- Solvers -----
   pnp::PNPSolver pnp_;
 
+  // One chain per device_id in 1..255. device_id 0 is the pose-graph head chain above.
+  struct DeviceChain {
+    camera::Rig rig{};
+    std::unique_ptr<pnp::PNPSolver> pnp;
+    std::map<TrackId, StagingTrack3d> staging;
+    KeyFrameId tail = InvalidKeyFrameId;
+  };
+  // Heap-allocated: DeviceChain holds a camera::Rig, which is not movable, so the map stores pointers.
+  std::unordered_map<uint8_t, std::unique_ptr<DeviceChain>> device_chains_;
+
   // ----- keep_track_poses_ functionality -----
   bool keep_track_poses_ = false;
   std::map<KeyFrameId, FrameId> keyframe_sources_;
@@ -405,6 +436,15 @@ private:
                        const std::vector<VOFrameData::Track2DXY>& tracks2d_norm,  // normalized coordinates
                        const std::map<TrackId, Vector3T>& tracks3d_rel,           // coordinates in rig space
                        Isometry3T& pose, Matrix6T& covariance) const;
+
+  bool CalcBetweenPoseOnRig(const camera::Rig& rig, const pnp::PNPSolver& solver, KeyFrameId from, KeyFrameId to,
+                            const std::vector<VOFrameData::Track2DXY>& tracks2d_norm,
+                            const std::map<TrackId, Vector3T>& tracks3d_rel, Isometry3T& pose,
+                            Matrix6T& covariance) const;
+
+  // Move tracks observed on `keyframe_id` into `staging`, and turn tracks that this frame lost into landmarks.
+  void StageAndPromoteTracks(std::map<TrackId, StagingTrack3d>& staging, const camera::Rig& rig,
+                             KeyFrameId keyframe_id, const VOFrameData& frame_data, const Images& images);
 
   // callback for landmarks_spatial_index_->RemoveDeadLandmarks()
   void RemoveLandmarkRelation(LandmarkId landmark_id, KeyFrameId keyframe_id);

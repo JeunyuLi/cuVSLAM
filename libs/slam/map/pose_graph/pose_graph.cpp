@@ -132,6 +132,37 @@ KeyFrameId PoseGraph::AddKeyframe(const PoseGraphHypothesis& pgh, const Isometry
   return keyframe_id;
 }
 
+KeyFrameId PoseGraph::AddKeyframeAfter(KeyFrameId parent, const PoseGraphHypothesis& pgh, const Isometry3T* pose_rel,
+                                       const Matrix6T* covariance, const std::string& frame_information,
+                                       const PoseGraphKeyframeInfo& extra_keyframe_info,
+                                       const PoseGraphEdgeStat* stat) {
+  TRACE_EVENT ev = profiler_domain_.trace_event("AddKeyframeAfter", profiler_color_);
+  const bool parent_valid = keyframes_.find(parent) != keyframes_.end();
+  // A relative pose with no parent would invent an edge. Refuse before taking an id.
+  if (!parent_valid && pose_rel != nullptr) {
+    return InvalidKeyFrameId;
+  }
+
+  const KeyFrameId keyframe_id = next_keyframe_auto_id_++;
+  if (keyframes_.find(keyframe_id) != keyframes_.end()) {
+    SlamStderr("Failed to add keyframe to pose graph with auto_id.\n");
+    return InvalidKeyFrameId;
+  }
+
+  auto& keyframe = keyframes_[keyframe_id];
+  keyframe.frame_information = frame_information;
+  keyframe.keyframe_info = extra_keyframe_info;
+  // Do not change head_keyframe_id_ and do not touch latest_keyframes_: both belong to the head chain,
+  // and keyframe reduction walks latest_keyframes_.
+
+  if (parent_valid && pose_rel != nullptr && covariance != nullptr) {
+    AddEdge(pgh, parent, keyframe_id, *pose_rel, *covariance, stat);
+  }
+
+  log::Message<LogFrames>(log::kInfo, "AddKeyframeAfter() = %zd", keyframe_id);
+  return keyframe_id;
+}
+
 void PoseGraph::RemoveKeyframe(KeyFrameId keyframe_id) {
   TRACE_EVENT ev = profiler_domain_.trace_event("RemoveKeyframe", profiler_color_);
   // remove all edges with keyframe_id

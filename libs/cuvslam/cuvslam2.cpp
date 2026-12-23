@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "common/error.h"
 #include "common/isometry.h"
@@ -496,6 +497,37 @@ void CheckMultisensorDepths(const Odometry::ImageSet& depths, bool use_gpu,
                            "Duplicate depth image for camera " + std::to_string(cam_id));
     }
   }
+}
+
+bool ImagesFromDeviceState(const Odometry::State& state, int32_t num_cameras, sof::Images& images, std::string& error) {
+  images.assign(static_cast<size_t>(std::max(num_cameras, 0)), nullptr);
+  for (int32_t cam_id = 0; cam_id < num_cameras; ++cam_id) {
+    const auto it = state.context.find(static_cast<uint8_t>(cam_id));
+    if (it == state.context.end() || it->second == nullptr) {
+      error = "state.context is missing an image for camera " + std::to_string(cam_id);
+      return false;
+    }
+    images[static_cast<size_t>(cam_id)] = std::static_pointer_cast<sof::ImageContext>(it->second);
+  }
+  return true;
+}
+
+odom::IVisualOdometry::VOFrameStat StatFromState(const Odometry::State& state) {
+  odom::IVisualOdometry::VOFrameStat stat;
+  stat.keyframe = state.keyframe;
+  stat.heating = state.warming_up;
+  stat.tracks2d.reserve(state.observations.size());
+  for (const auto& obs : state.observations) {
+    Track2D track;
+    track.track_id = obs.id;
+    track.uv = Vector2T(obs.u, obs.v);
+    track.cam_id = static_cast<CameraId>(obs.camera_index);
+    stat.tracks2d.push_back(track);
+  }
+  for (const auto& landmark : state.landmarks) {
+    stat.tracks3d[landmark.id] = Vector3T{landmark.coords[0], landmark.coords[1], landmark.coords[2]};
+  }
+  return stat;
 }
 
 }  // anonymous namespace
@@ -1176,7 +1208,46 @@ public:
   std::vector<uint8_t> primary_cameras_;
   bool use_gpu_ = true;
   bool gt_align_mode_ = false;
+  bool sync_mode_ = false;
+  uint32_t max_map_size_ = 300;
+
+  // Rigs of devices that write into this map. Declared before async_slam_ so the camera models outlive it:
+  // the map keeps pointers to them.
+  struct DeviceRig {
+    std::vector<std::unique_ptr<camera::ICameraModel>> models;
+    camera::Rig rig;
+  };
+  std::unordered_map<uint8_t, std::unique_ptr<DeviceRig>> device_rigs_;
   std::unique_ptr<slam::AsyncSlam> async_slam_;
+
+  // Empty when this Slam was constructed with sync_mode and an unlimited map.
+  std::string LiveMapConfigError() const {
+    if (!sync_mode_) {
+      return "sync_mode must be true";
+    }
+    if (max_map_size_ != 0) {
+      return "max_map_size must be 0";
+    }
+    return {};
+  }
+
+  // The rig stored for `device_id` on the first call. A later call with a different camera count fails.
+  const camera::Rig* RigForDevice(uint8_t device_id, const Rig& rig, std::string& error) {
+    const auto it = device_rigs_.find(device_id);
+    if (it != device_rigs_.end()) {
+      if (it->second->rig.num_cameras != static_cast<int32_t>(rig.cameras.size())) {
+        error = "device rig camera count changed";
+        return nullptr;
+      }
+      return &it->second->rig;
+    }
+    CheckCameras(rig);
+    auto owned = std::make_unique<DeviceRig>();
+    SetTrackerRigAndIntrinsics(owned->models, owned->rig, rig.cameras);
+    const camera::Rig* stored = &owned->rig;
+    device_rigs_.emplace(device_id, std::move(owned));
+    return stored;
+  }
   std::atomic<uint64_t> frame_id_ = 0;
 
   // views
@@ -1237,6 +1308,8 @@ public:
     }
     use_gpu_ = config.use_gpu;
     gt_align_mode_ = config.gt_align_mode;
+    sync_mode_ = config.sync_mode;
+    max_map_size_ = config.max_map_size;
     if (config.gt_align_mode) {
       THROW_INVALID_ARG_IF(!config.sync_mode, "sync_mode should be enabled for gt_align_mode.");
       THROW_INVALID_ARG_IF(config.planar_constraints, "planar_constraints should be disabled for gt_align_mode.");
@@ -1356,6 +1429,75 @@ void Slam::Track(const Odometry::State& state, const Pose* gt_pose) {
     }
     landmarks_view->timestamp_ns = state.timestamp_ns;
   }
+}
+
+Result<Pose> Slam::LocalizeInLiveMap(const Rig& device_rig, const Odometry::State& state, const Pose& guess_pose,
+                                     const LocalizationSettings& settings) {
+  const std::string config_error = impl->LiveMapConfigError();
+  if (!config_error.empty()) {
+    return Result<Pose>::Error(config_error);
+  }
+
+  std::vector<std::unique_ptr<camera::ICameraModel>> models;
+  camera::Rig internal_rig;
+  try {
+    CheckCameras(device_rig);
+    SetTrackerRigAndIntrinsics(models, internal_rig, device_rig.cameras);
+  } catch (const std::invalid_argument& e) {
+    return Result<Pose>::Error(e.what());
+  }
+
+  sof::Images images;
+  std::string error;
+  if (!ImagesFromDeviceState(state, internal_rig.num_cameras, images, error)) {
+    return Result<Pose>::Error(error);
+  }
+
+  Isometry3T world_from_rig = Isometry3T::Identity();
+  if (!impl->async_slam_->LocalizeInLiveMap(internal_rig, images, ConvertPoseToIsometry(guess_pose), settings,
+                                            world_from_rig, error)) {
+    return Result<Pose>::Error(error);
+  }
+  return Result<Pose>::Success(ConvertIsometryToPose(world_from_rig));
+}
+
+Result<Pose> Slam::TrackDevice(uint8_t device_id, const Rig& device_rig, const Odometry::State& state,
+                               const Pose& world_from_rig) {
+  const std::string config_error = impl->LiveMapConfigError();
+  if (!config_error.empty()) {
+    return Result<Pose>::Error(config_error);
+  }
+  if (device_id == 0) {
+    return Result<Pose>::Error("device_id 0 is reserved for the camera that owns the map");
+  }
+
+  std::string error;
+  const camera::Rig* internal_rig = nullptr;
+  try {
+    internal_rig = impl->RigForDevice(device_id, device_rig, error);
+  } catch (const std::invalid_argument& e) {
+    return Result<Pose>::Error(e.what());
+  }
+  if (internal_rig == nullptr) {
+    return Result<Pose>::Error(error.empty() ? "device rig camera count changed" : error);
+  }
+
+  sof::Images images;
+  if (state.keyframe) {
+    if (state.observations.empty()) {
+      return Result<Pose>::Error("keyframe has no observations");
+    }
+    if (!ImagesFromDeviceState(state, internal_rig->num_cameras, images, error)) {
+      return Result<Pose>::Error(error);
+    }
+  }
+
+  Isometry3T result = Isometry3T::Identity();
+  if (!impl->async_slam_->TrackDevice(device_id, *internal_rig, state.frame_id, state.timestamp_ns, StatFromState(state),
+                                      images, ConvertPoseToIsometry(world_from_rig), result, error)) {
+    return Result<Pose>::Error(error);
+  }
+  return Result<Pose>::Success(ConvertIsometryToPose(result));
 }
 
 Pose Slam::GetPose() const { return ConvertIsometryToPose(impl->async_slam_->GetSlamPose()); }

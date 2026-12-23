@@ -192,7 +192,7 @@ void LoopClosureSolverSimple::SelectLandmarksCandidates(const LoopClosureTask& t
     }
     landmarks_spatial_index.QueryLandmarksByCameraPose(task.guess_world_from_rig, cam_ids, *task.pose_graph_hypothesis,
                                                        query_options,
-                                                       [&](LandmarkId id) { lsi_candidate_ids.push_back(id); });
+                                                       [&](LandmarkId id) { lsi_candidate_ids.push_back(id); }, &rig_);
   }
 
   for (CameraId cam_id = 0; cam_id < task.current_images.size(); ++cam_id) {

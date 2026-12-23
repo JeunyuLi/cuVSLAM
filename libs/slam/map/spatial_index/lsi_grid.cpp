@@ -867,7 +867,8 @@ bool LSIGrid::QueryV(const std::function<bool(LandmarkId)>& func) const {
 
 void LSIGrid::QueryLandmarksByCameraPoseV(const Isometry3T& pose, const std::vector<CameraId>& cam_ids,
                                           const PoseGraphHypothesis& pose_graph_hypothesis, const QueryOptions& option,
-                                          const std::function<void(LandmarkId)>& func) const {
+                                          const std::function<void(LandmarkId)>& func,
+                                          const camera::Rig* query_rig) const {
   const Vector3T pose_guess_tran = pose.translation();
 
   std::vector<LandmarkId> candidates;
@@ -910,10 +911,17 @@ void LSIGrid::QueryLandmarksByCameraPoseV(const Isometry3T& pose, const std::vec
   std::sort(candidates.begin(), candidates.end());
   const auto it_last = std::unique(candidates.begin(), candidates.end());
 
+  const camera::Rig& query = query_rig != nullptr ? *query_rig : rig_;
   std::unordered_map<CameraId, Isometry3T> cams_from_world;
+  std::vector<CameraId> query_cam_ids;
   cams_from_world.reserve(cam_ids.size());
+  query_cam_ids.reserve(cam_ids.size());
   for (CameraId cam_id : cam_ids) {
-    cams_from_world[cam_id] = rig_.camera_from_rig[cam_id] * pose.inverse();
+    if (cam_id >= query.num_cameras || query.intrinsics[cam_id] == nullptr) {
+      continue;
+    }
+    cams_from_world[cam_id] = query.camera_from_rig[cam_id] * pose.inverse();
+    query_cam_ids.push_back(cam_id);
   }
 
   for (auto it_id = candidates.begin(); it_id != it_last; ++it_id) {
@@ -922,7 +930,7 @@ void LSIGrid::QueryLandmarksByCameraPoseV(const Isometry3T& pose, const std::vec
     if (!GetLandmarkOrStagedCoords(landmark_id, pose_graph_hypothesis, landmark_xyz)) {
       continue;
     }
-    if (IsLandmarkInAnyFrustum(rig_, cam_ids, cams_from_world, landmark_xyz)) {
+    if (IsLandmarkInAnyFrustum(query, query_cam_ids, cams_from_world, landmark_xyz)) {
       func(landmark_id);
     }
   }

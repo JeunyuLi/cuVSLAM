@@ -455,6 +455,12 @@ bool LocalizerAndMapper::SaveLoadedMap(const std::string& path) {
 
 void LocalizerAndMapper::DetectLoopClosure(const ILoopClosureSolver& loop_closure_solver, const Images& images,
                                            const Isometry3T& world_from_rig_guess, LoopClosureStatus& status) {
+  DetectLoopClosure(loop_closure_solver, rig_, images, world_from_rig_guess, status);
+}
+
+void LocalizerAndMapper::DetectLoopClosure(const ILoopClosureSolver& loop_closure_solver, const camera::Rig& rig,
+                                           const Images& images, const Isometry3T& world_from_rig_guess,
+                                           LoopClosureStatus& status) {
   TRACE_EVENT ev = profiler_domain_.trace_event("LC()", profiler_color_);
 
   status = LoopClosureStatus();
@@ -474,7 +480,7 @@ void LocalizerAndMapper::DetectLoopClosure(const ILoopClosureSolver& loop_closur
   }
 
   const LSIGrid& lsi = *map_.landmarks_spatial_index_;
-  SlamCheckHypothesis(lsi, &loop_closure_solver, rig_, map_.feature_descriptor_ops_.get(), task);
+  SlamCheckHypothesis(lsi, &loop_closure_solver, rig, map_.feature_descriptor_ops_.get(), task);
 
   status.keyframes_in_sight.assign(task.keyframes_in_sight.begin(), task.keyframes_in_sight.end());
   status.success = task.succesed;
@@ -539,6 +545,59 @@ bool LocalizerAndMapper::ApplyLoopClosureResult(const Isometry3T& world_from_lc,
     }
   }
   return true;
+}
+
+bool LocalizerAndMapper::ApplyDeviceLoopClosureResult(uint8_t device_id, const Isometry3T& world_from_lc,
+                                                      const Matrix6T& lc_pose_covariance,
+                                                      const std::vector<LandmarkInSolver>& lc_landmarks) {
+  const auto chain = device_chains_.find(device_id);
+  if (chain == device_chains_.end() || chain->second->tail == InvalidKeyFrameId) {
+    return false;
+  }
+  const KeyFrameId tail = chain->second->tail;
+
+  PoseGraphEdgeStat edge_stat;
+  const KeyFrameId lckf = FindKeyframeWithMostLandmarks(lc_landmarks, &edge_stat);
+  if (lckf == InvalidKeyFrameId) {
+    return false;
+  }
+
+  const Isometry3T* world_from_tail = map_.pose_graph_hypothesis_.GetKeyframePose(tail);
+  if (!world_from_tail) {
+    return false;
+  }
+  const Isometry3T* world_from_lckf = map_.pose_graph_hypothesis_.GetKeyframePose(lckf);
+  if (!world_from_lckf) {
+    return false;
+  }
+
+  const Isometry3T tail_from_world = world_from_tail->inverse();
+  const Isometry3T& world_from_estimate = *world_from_tail;
+  const Isometry3T tail_from_estimate = tail_from_world * world_from_estimate;
+  const Isometry3T estimate_from_tail = tail_from_estimate.inverse();
+  const Isometry3T world_from_corrected_tail = world_from_lc * estimate_from_tail;
+  const Isometry3T lckf_from_world = world_from_lckf->inverse();
+  const Isometry3T lckf_from_corrected_tail = lckf_from_world * world_from_corrected_tail;
+
+  if (!AddEdgeToPoseGraph(lckf, tail, lckf_from_corrected_tail, lc_pose_covariance, edge_stat)) {
+    return false;
+  }
+  for (const auto& landmark_in_solver : lc_landmarks) {
+    const bool valid = map_.pose_graph_.AddLandmarkRelation(landmark_in_solver.id, tail);
+    if (valid) {
+      map_.landmarks_spatial_index_->AddLandmarkRelation(landmark_in_solver.id, tail, nullptr,
+                                                         landmark_in_solver.uv_norm, map_.pose_graph_hypothesis_);
+    }
+  }
+  return true;
+}
+
+KeyFrameId LocalizerAndMapper::GetDeviceChainTail(uint8_t device_id) const {
+  const auto chain = device_chains_.find(device_id);
+  if (chain == device_chains_.end()) {
+    return InvalidKeyFrameId;
+  }
+  return chain->second->tail;
 }
 
 // Optimize
@@ -742,6 +801,13 @@ bool LocalizerAndMapper::CalcBetweenPose(
     const std::vector<VOFrameData::Track2DXY>& tracks2d_norm,  // normalized coordinates
     const std::map<TrackId, Vector3T>& tracks3d_rel,           // coordinates in rig space
     Isometry3T& pose, Matrix6T& covariance) const {
+  return CalcBetweenPoseOnRig(rig_, pnp_, from, to, tracks2d_norm, tracks3d_rel, pose, covariance);
+}
+
+bool LocalizerAndMapper::CalcBetweenPoseOnRig(
+    const camera::Rig& rig, const pnp::PNPSolver& solver, KeyFrameId from, KeyFrameId to,
+    const std::vector<VOFrameData::Track2DXY>& tracks2d_norm, const std::map<TrackId, Vector3T>& tracks3d_rel,
+    Isometry3T& pose, Matrix6T& covariance) const {
   // xyz in "from" keyframe space
   // uv in "to" keyframe space
   // if keyframe==InvalidKeyframeId - use tracks2d_norm and tracks3d_rel
@@ -801,7 +867,7 @@ bool LocalizerAndMapper::CalcBetweenPose(
     TrackId track_id = pnp_landmarks.size();
     pnp_landmarks.insert({track_id, xyz});
 
-    const camera::ICameraModel& intrinsics = *this->rig_.intrinsics[track_xy.cam_id];
+    const camera::ICameraModel& intrinsics = *rig.intrinsics[track_xy.cam_id];
     pnp_observations.emplace_back(track_xy.cam_id, track_id, uv_norm,
                                   camera::ObservationInfoUVToNormUV(intrinsics, camera::GetDefaultObservationInfoUV()));
   }
@@ -809,7 +875,7 @@ bool LocalizerAndMapper::CalcBetweenPose(
   Isometry3T rig_from_world_estimate = Isometry3T::Identity();
   Matrix6T precision;
   bool res =
-      pnp_.solve(rig_from_world_estimate, precision, pnp_observations, pnp_landmarks, pnp::PNPSettings::LCSettings());
+      solver.solve(rig_from_world_estimate, precision, pnp_observations, pnp_landmarks, pnp::PNPSettings::LCSettings());
 
   if (!res) {
     return false;

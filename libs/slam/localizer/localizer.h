@@ -75,6 +75,11 @@ public:
 
   bool Localize(const Isometry3T& guess_pose, const sof::Images& images, LocalizationResult& result);
 
+  // Grid search on a map the caller owns. Does not modify `live_map` and does not take ownership of it.
+  // Init() must have run. The solvers built there use this localizer's rig.
+  bool LocalizeInLiveMap(LocalizerAndMapper& live_map, const Isometry3T& guess_pose, const sof::Images& images,
+                         Isometry3T& world_from_rig, Matrix6T& covariance);
+
   // Try each guess in turn; true on the first that verifies.
   bool Localize(const std::vector<Isometry3T>& guess_poses, const sof::Images& images, LocalizationResult& result);
 
@@ -117,6 +122,8 @@ private:
 
   camera::Rig rig_;
   LocalizerOptions options_;
+  // Non-null only during LocalizeInLiveMap: FastLoopClosure and AccurateLoopClosure search this map.
+  LocalizerAndMapper* search_target_ = nullptr;
   std::unique_ptr<LocalizerAndMapper> slam_;
   std::unique_ptr<ILoopClosureSolver> first_lcs_;
   std::unique_ptr<ILoopClosureSolver> second_lcs_;
@@ -134,6 +141,8 @@ private:
   mutable std::unordered_map<LandmarkId, uint32_t> tracked_landmarks_;
 
   bool Step();
+
+  LocalizerAndMapper& MapForSearch() const;
 
   bool GenerateTrial(uint64_t trial, Isometry3T& isometry_current) const;
 
